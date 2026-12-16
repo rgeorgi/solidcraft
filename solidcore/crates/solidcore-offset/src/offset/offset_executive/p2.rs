@@ -1689,6 +1689,12 @@ pub fn offset_brep(
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
     let mut executive = configured_executive(original, options);
+    // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its result
+    // states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
+    if let Some(coarse) = super::p1::runaway_fit_tolerance(kernel, original, options.distance, &[])?
+    {
+        executive.set_approximation_tol_3d(coarse);
+    }
     // before `collapse_offset_status`, which would make the refusal a generic failure
     executive.check_resolvable(OP_OFFSET, original)?;
     // (not upstream) the source's own attributes go to the caller's stores, as
@@ -1913,10 +1919,12 @@ impl OffsetExecutive {
             if !brep_is_manifold_solid(&shell)? && !options.create_offset_solid {
                 return Ok(shell);
             }
+            // (a runaway fit's shell states its coarser tolerance: its nets are fitted to it)
+            let fit_tolerance = tolerance.max(shell.tolerance());
             OffsetExecutive::replace_implicit_offsets(
                 kernel,
                 &mut shell,
-                tolerance,
+                fit_tolerance,
                 &mut NotificationStores {
                     records: &mut *notifications.records,
                     attributes: &mut *notifications.attributes,
@@ -5141,6 +5149,13 @@ fn run_shell_offset(
     };
     let Some((mut source, open, triangles)) = regularized else {
         let mut executive = configured_shell_executive(original, options, faces);
+        // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its
+        // result states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
+        if let Some(coarse) =
+            super::p1::runaway_fit_tolerance(kernel, original, options.offset.distance, faces)?
+        {
+            executive.set_approximation_tol_3d(coarse);
+        }
         executive.use_creator_tangency_tol(kernel);
         return executive.do_solid_offset(
             kernel,

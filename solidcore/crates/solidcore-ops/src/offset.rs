@@ -592,6 +592,9 @@ fn replace_closed(
     made: Brep,
     expect: Expect,
 ) -> solidcore::Result<Result<()>> {
+    // (a runaway offset fit raises the body's tolerance: its other faces are stated at it)
+    let mut made = made;
+    solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
     Ok(finish_closed(k, made, expect)?.map(|r| *b = r))
 }
 

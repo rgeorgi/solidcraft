@@ -2675,7 +2675,40 @@ fn include_patch_bound(worst: f64, whole: f64, quarters: impl FnOnce() -> f64) -
 /// in [`MAX_ROUNDS`] rounds or [`MAX_SPANS`] spans (a pole, or a fold the regularity
 /// test let through).
 pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<CertifiedOffset> {
-    offset_net(k, s, d, tol, Judge::Proved)
+    offset_net(k, s, d, tol, Judge::Proved, false)?.ok_or_else(|| invalid("an unbudgeted net"))
+}
+
+/// The most knots [`offset_net`] inserts in a direction of the base, at `tol`, before
+/// [`certified_offset_within`] and [`sampled_offset_within`] fit the net to their coarsest
+/// tolerance instead: eight for each of the base's spans there, and never fewer than
+/// [`RELAX_AFTER_MIN`]. A fit that needs more is one a tolerance far finer than its surface
+/// asks for drives (an imported degree-12 loft's 1.2 mm offset fitted to a file's 1e-7 mm took
+/// 866 × 512 spans); every other fit is the one [`certified_offset`] makes.
+const RELAX_AFTER_PER_SPAN: usize = 8;
+/// The least [`RELAX_AFTER_PER_SPAN`] budget, in knots per direction.
+const RELAX_AFTER_MIN: usize = 256;
+
+/// [`certified_offset`] at `tol`, unless its net needs more knots than its budget
+/// ([`RELAX_AFTER_PER_SPAN`]): then fitted again from the start at `coarsest` (where that
+/// is coarser), whose bound the net states. `coarsest` no finer than `tol`.
+///
+/// # Errors
+///
+/// Those of [`certified_offset`].
+pub fn certified_offset_within(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    coarsest: f64,
+) -> Result<CertifiedOffset> {
+    if coarsest > tol {
+        if let Some(made) = offset_net(k, s, d, tol, Judge::Proved, true)? {
+            return Ok(made);
+        }
+        return certified_offset(k, s, d, coarsest);
+    }
+    certified_offset(k, s, d, tol)
 }
 
 /// How [`offset_net`] judges each patch of a candidate net.
@@ -2708,10 +2741,49 @@ const SAMPLES: usize = 7;
 ///
 /// A cancel or an empty fuel tank; those of [`certified_offset`].
 pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(CertifiedOffset, bool)> {
-    match offset_net(k, s, d, tol, Judge::Sampled) {
+    sampled_offset_within(k, s, d, tol, tol)
+}
+
+/// Whether the offset of `s` by `d`, sampled to `tol` ([`sampled_offset`]'s net), needs more
+/// knots than its budget ([`RELAX_AFTER_PER_SPAN`]): a runaway fit, which an offset gives a
+/// coarser tolerance before it builds anything ([`certified_offset_within`]). `false` where the
+/// net cannot be made (the offset's own construction then says why).
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank.
+pub fn offset_fit_runs_away(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<bool> {
+    match offset_net(k, s, d, tol, Judge::Sampled, true) {
+        Ok(made) => Ok(made.is_none()),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// [`sampled_offset`] at `tol`, fitted again at `coarsest` where its net needs more knots
+/// than its budget, as [`certified_offset_within`].
+///
+/// # Errors
+///
+/// Those of [`sampled_offset`].
+pub fn sampled_offset_within(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    coarsest: f64,
+) -> Result<(CertifiedOffset, bool)> {
+    let budgeted = coarsest > tol;
+    let sampled = match offset_net(k, s, d, tol, Judge::Sampled, budgeted) {
+        Ok(Some(made)) => Ok(made),
+        Ok(None) => offset_net(k, s, d, coarsest, Judge::Sampled, false)
+            .and_then(|made| made.ok_or_else(|| invalid("an unbudgeted net"))),
+        Err(e) => Err(e),
+    };
+    match sampled {
         Ok(made) => Ok((made, true)),
         Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
-        Err(_) => Ok((certified_offset(k, s, d, tol)?, false)),
+        Err(_) => Ok((certified_offset_within(k, s, d, tol, coarsest)?, false)),
     }
 }
 
@@ -2793,7 +2865,14 @@ type Judged = (f64, [Option<f64>; 2], Option<PatchProof>);
 
 /// [`certified_offset`] and [`sampled_offset`]: the net refined until every patch is within
 /// `tol`, judged as `judge` says.
-fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<CertifiedOffset> {
+fn offset_net(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    judge: Judge,
+    budgeted: bool,
+) -> Result<Option<CertifiedOffset>> {
     if !positive(d.abs()) || !positive(tol) {
         return Err(invalid("a zero offset distance or tolerance"));
     }
@@ -2832,8 +2911,20 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     }
     let mut extra_u: Vec<f64> = Vec::new();
     let mut extra_v: Vec<f64> = Vec::new();
+    // the knots each direction may take before a budgeted fit gives up at `tol`
+    let allowed = |breaks: &[f64]| {
+        breaks
+            .len()
+            .saturating_sub(1)
+            .saturating_mul(RELAX_AFTER_PER_SPAN)
+            .max(RELAX_AFTER_MIN)
+    };
+    let (allowed_u, allowed_v) = (allowed(&sub), allowed(&svb));
     for _round in 0..MAX_ROUNDS {
         k.check_cancelled(OP)?;
+        if budgeted && (extra_u.len() > allowed_u || extra_v.len() > allowed_v) {
+            return Ok(None);
+        }
         let ku = offset_knots(&sub, &sub_mults, &smooth_u, p, &extra_u)?;
         let kv = offset_knots(&svb, &svb_mults, &smooth_v, q, &extra_v)?;
         let gu = greville(&ku);
@@ -2930,11 +3021,11 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 Judge::Proved => record_bound(&ub, &vb, &ps, &gub, &gvb, &gp, &proofs, d, &b),
                 Judge::Sampled => None,
             };
-            return Ok(CertifiedOffset {
+            return Ok(Some(CertifiedOffset {
                 surface: g,
                 bound: worst,
                 record_bound,
-            });
+            }));
         }
         for (extra, mut add) in [(&mut extra_u, split_u), (&mut extra_v, split_v)] {
             add.sort_by(f64::total_cmp);
